@@ -242,21 +242,42 @@ library tui
     exposed-modules:
         Tui.App
         Tui.Config
+        Tui.Database
+        Tui.Failure
+        Tui.Hint
+        Tui.Jev
+        Tui.Layout
+        Tui.Json
+        Tui.Panes
         Tui.Render
         Tui.Theme
+    -- **`time` is here for one thing**: the project database names a session
+    -- the way he asked for — `Friday 12:25 6.11.2026` — and a readable local
+    -- date needs a calendar. It is a GHC boot library, so it adds no tree.
     build-depends:
-        base           ^>=4.21.2.0,
+        base              ^>=4.21.2.0,
         thena:view,
-        brick          >=2.13 && <2.14,
-        directory      >=1.3  && <1.4,
-        filepath       >=1.5  && <1.6,
-        mtl            >=2.3  && <2.4,
-        microlens      >=0.5  && <0.6,
-        microlens-mtl  >=0.2.1 && <0.3,
-        text           >=2.1  && <2.2,
-        text-zipper    >=0.13 && <0.14,
-        vty            >=6.0  && <7,
-        vty-unix       >=0.4  && <0.5
+        aeson             >=2.2  && <2.3,
+        brick             >=2.13 && <2.14,
+        bytestring        >=0.12 && <0.13,
+        containers        >=0.7  && <0.9,
+        directory         >=1.3  && <1.4,
+        filepath          >=1.5  && <1.6,
+        http-client       >=0.7  && <0.8,
+        http-client-tls   >=0.3  && <0.4,
+        http-types        >=0.12 && <0.13,
+        mtl               >=2.3  && <2.4,
+        microlens         >=0.5  && <0.6,
+        microlens-mtl     >=0.2.1 && <0.3,
+        text              >=2.1  && <2.2,
+        text-zipper       >=0.13 && <0.14,
+        time              >=1.12 && <1.15,
+        vty               >=6.0  && <7,
+        vty-unix          >=0.4  && <0.5,
+        -- **Named here although brick brings it anyway**: 'Tui.Panes' builds a
+        -- 'Text.Wrap.WrapSettings' of its own, so this package is imported
+        -- directly and a direct import is a direct dependency.
+        word-wrap         >=0.5  && <0.6
 
 executable thena-tui
     import:             warnings
@@ -406,6 +427,7 @@ test-suite thena-tui-test
     main-is:            Main.hs
     other-modules:
         DrawingTests
+        LayoutTests
     build-depends:
         base         ^>=4.21.2.0,
         thena:tui,
@@ -414,6 +436,7 @@ test-suite thena-tui-test
         text         >=2.1  && <2.2,
         vector       >=0.13 && <0.14,
         vty          >=6.0  && <7,
+        word-wrap    >=0.5  && <0.6,
         tasty        >=1.5  && <1.6,
         tasty-hunit  >=0.10 && <0.11
 

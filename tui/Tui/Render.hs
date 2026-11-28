@@ -2,12 +2,20 @@
 --
 -- **Per-span attributes, not flat text.** A folded literal wants "a
 -- different background and typeface" (his words) applied to exactly its own
--- span, not the whole line — a 'String' cannot carry that, so the
--- development/proof-term rendering below builds 'Widget's directly and
--- composes them with '<+>'/'vBox', the same way brick composes anything
--- else. The machine pane stays plain text for this pass — it rarely holds
--- literals worth folding, and doing it there too is more of the same
--- pattern, not a new design question; noted, not a `CLOSEOUT.md` item.
+-- span, not the whole line — a 'String' cannot carry that. The machine pane
+-- stays plain text for this pass — it rarely holds literals worth folding,
+-- and doing it there too is more of the same pattern, not a new design
+-- question; noted, not a `CLOSEOUT.md` item.
+--
+-- **A term is built as 'Piece's and laid out by 'flow', not glued together
+-- with '<+>'** — `~r4gvd`, his report of 2026-11-12: /"make sure that each smaller pane
+-- correctly line-breaks."/ An '<+>' of 'str's is one unbreakable row as wide
+-- as the term is long, so in a pane a quarter of the screen wide everything
+-- past the edge was simply not drawn: measured under a pty, the proof-term
+-- pane showed @> guess eta : (A : Type₀) -@ and stopped there. A 'Piece'
+-- carries its own attribute, so the fold's per-span colouring survives being
+-- broken across lines, which is the thing a 'String' could not do and the
+-- reason this module existed in the first place.
 module Tui.Render
   ( Fold (..)
   , isUnderneath
@@ -17,12 +25,22 @@ module Tui.Render
   , renderDevelopment
   , renderGoals
   , renderMachineView
+  , displayText
+  , developmentText
+  , goalTexts
+  , ruleHeadText
+  , mark
   ) where
 
-import Data.List (intercalate, intersperse, isPrefixOf)
+import Data.Char (isSpace)
+import Data.Function (on)
+import Data.List (groupBy, intercalate, intersperse, isPrefixOf)
 
 import Brick
-  ( Widget
+  ( Size (Fixed, Greedy)
+  , Widget (Widget, render)
+  , availWidthL
+  , getContext
   , hBox
   , padLeft
   , str
@@ -32,10 +50,12 @@ import Brick
   )
 import Brick.AttrMap (AttrName, attrName)
 import Brick.Widgets.Core (Padding (Pad))
+import Lens.Micro ((^.))
 
 import Thena.View.Address (Address (..))
 import Thena.View.Core (Binding (..), Display (..), ObjectItem (..), Reachable (..), Shape (..))
 import Thena.View.Development (ConstraintView (..), LinkShape (..), LinkView (..))
+import Thena.View.Goals (GoalKind (..), GoalView (..))
 import Thena.View.Instral
   ( OperandView (..)
   , SkeletonView (..)
@@ -44,6 +64,7 @@ import Thena.View.Instral
   , ValueView (..)
   )
 import Thena.View.Machine (FrameView (..), MachineView (..))
+import Thena.View.Rules (TestView (..))
 
 -- | Whether the reading-flow fold is on, and if so, where the cursor is —
 -- an 'ARegion' folds unless the cursor stands at or beneath its own
@@ -66,6 +87,133 @@ expandedAt :: Fold -> Address -> Bool
 expandedAt NoFold _ = True
 expandedAt (Fold focus) at = at `isUnderneath` focus
 
+-- * Pieces, and how a line of them breaks
+
+-- | **A run of characters and the attribute it is drawn in.** The unit the
+-- term drawers below build, in place of a 'Widget' each: a list of these is
+-- a line of text that still knows which parts of itself are a folded literal
+-- or a splice, and a list of them can be measured and broken, which a
+-- 'Widget' cannot.
+data Piece = Piece
+  { pieceText :: String
+  , pieceAttr :: Maybe AttrName
+    -- ^ 'Nothing' is the ambient attribute. **Set, not stacked** — brick's
+    -- own 'withAttr' is a field assignment rather than a stack (it is why
+    -- @placeholder.recovered@ exists as a named combination), so a piece
+    -- carrying one name is exactly as expressive as the nesting it replaces.
+  }
+
+plain :: String -> [Piece]
+plain t = [Piece t Nothing]
+
+inAttr :: AttrName -> [Piece] -> [Piece]
+inAttr an = map (\p -> p { pieceAttr = Just an })
+
+-- | **Pieces, laid out across however many columns there turn out to be.**
+-- Greedy fill: as many pieces as fit, break at a space, and a continuation
+-- line is indented by 'hangIndent' so it reads as the same line carried over
+-- rather than as a new one.
+--
+-- **The width is the terminal's own**, read from the render context — the
+-- pane widths are percentages of a screen nobody knows the size of until it
+-- is drawn, so a constant here would be wrong on every screen but one. The
+-- widget is horizontally 'Greedy' on purpose: it is drawn after a fixed
+-- marker (@"> "@, @"? name : "@) in an 'hBox', and greedy is what makes
+-- brick hand it the columns that are left rather than the whole row.
+flow :: [Piece] -> Widget n
+flow pieces = Widget Greedy Fixed $ do
+  ctx <- getContext
+  render (vBox (map lineWidget (fill (max 1 (ctx ^. availWidthL)) (atomsOf pieces))))
+  where
+    lineWidget as = case concatMap atomRuns as of
+      [] -> str " "
+      ps -> hBox (map runWidget ps)
+    runWidget p = case pieceAttr p of
+      Nothing -> str (pieceText p)
+      Just an -> withAttr an (str (pieceText p))
+
+-- | How far a broken line's continuation is indented. **Two columns, the
+-- same step a pane row's own wrap takes** ('Tui.Panes.paneWrap'), so a term
+-- that breaks in the proof-term pane and a line that breaks in the output
+-- pane look like the same thing happening.
+hangIndent :: Int
+hangIndent = 2
+
+-- | One word, or one run of spaces. **A line may break between atoms and
+-- nowhere else**, which is what makes an atom the unit rather than a 'Piece':
+--
+--   * a drawer emits @"(A : "@ as one piece, and a layout that could only
+--     break between pieces would not break at the space inside it;
+--   * @"… (snd A B s)"@ and the @")"@ that closes the term around it are two
+--     pieces with no space between them, and a layout that broke between any
+--     two pieces put that @")"@ alone at the start of a line — measured under
+--     a pty, which is how this model replaced the first one.
+--
+-- So an atom is cut out of the pieces' concatenated text at whitespace, and
+-- **it keeps the attribute runs it spans** — a word that is half ordinary
+-- term and half folded literal is one atom of two runs, not two atoms.
+data Atom = Atom
+  { atomRuns  :: [Piece]
+  , atomSpace :: Bool
+  }
+
+atomLength :: Atom -> Int
+atomLength = sum . map (length . pieceText) . atomRuns
+
+-- | Cut an atom after @n@ columns, for the one case that has to cut: a word
+-- longer than the whole width.
+splitAtom :: Int -> Atom -> (Atom, Atom)
+splitAtom n a = (a { atomRuns = runs before }, a { atomRuns = runs after })
+  where
+    (before, after) = splitAt n (chars (atomRuns a))
+
+atomsOf :: [Piece] -> [Atom]
+atomsOf pieces =
+  [ Atom (runs group) (all (isSpace . fst) group)
+  | group <- groupBy ((==) `on` (isSpace . fst)) (chars pieces)
+  , not (null group)
+  ]
+
+-- | A piece list as characters, each carrying the attribute it is drawn in,
+-- and back again — the one place the piece boundaries are deliberately
+-- forgotten, so that only whitespace decides where a line may break.
+chars :: [Piece] -> [(Char, Maybe AttrName)]
+chars = concatMap (\p -> [(c, pieceAttr p) | c <- pieceText p])
+
+runs :: [(Char, Maybe AttrName)] -> [Piece]
+runs cs =
+  [ Piece (map fst (c : more)) (snd c)
+  | (c : more) <- groupBy ((==) `on` snd) cs
+  ]
+
+-- | Greedy fill into lines of at most @w@ columns.
+--
+-- **Three rules and the third is the one that matters here.** A space at the
+-- start of a line is dropped, because a break happens *at* the space and
+-- keeping it would indent the continuation by one more column than asked. A
+-- word that does not fit on a partly-filled line is tried on a fresh one. And
+-- **a word that does not fit on a fresh line either is cut** — a core term's
+-- name, a module path and a level-decorated global are each one unbreakable
+-- word and are routinely longer than a quarter of the screen, so refusing to
+-- cut them would be the clip this function exists to replace. It consumes at
+-- least one column per step, so it terminates at any width.
+fill :: Int -> [Atom] -> [[Atom]]
+fill w = line 0 [] 0
+  where
+    line base cur n as = case as of
+      [] -> [reverse cur | not (null cur)]
+      (a : rest)
+        | atomSpace a, n == base -> line base cur n rest
+        | n + len <= w -> line base (a : cur) (n + len) rest
+        | n > base -> reverse cur : continue as
+        | otherwise ->
+            let (here, over) = splitAtom (max 1 (w - n)) a
+             in reverse (here : cur) : continue (over : rest)
+        where
+          len = atomLength a
+    continue = line hangIndent [indent] hangIndent
+    indent = Atom [Piece (replicate hangIndent ' ') Nothing] True
+
 -- | Where a 'Display' is being drawn, which decides whether it needs
 -- parentheses. **The three rungs are 'Thena.Render'\'s own @Prec@ and the
 -- ladder is deliberately the same one** — @Shape@ carries no brackets, so
@@ -78,50 +226,82 @@ data Prec
   | AtAtom  -- ^ the argument side of an application
   deriving (Eq, Ord)
 
+-- | A term as a widget: its pieces, flowed. **The one entry point that is
+-- still a 'Widget'**, because a pane draws one term per line and the break
+-- decisions belong to the line as a whole — see 'flow'.
 renderDisplay :: Fold -> Display -> Widget n
-renderDisplay fold = renderAt fold AtTop
+renderDisplay fold = flow . displayPieces fold
 
-renderAt :: Fold -> Prec -> Display -> Widget n
-renderAt fold prec (Display _at shape) = renderShape fold prec shape
+displayPieces :: Fold -> Display -> [Piece]
+displayPieces fold = renderAt fold AtTop
 
-renderShape :: Fold -> Prec -> Shape -> Widget n
-renderShape fold prec shape = case shape of
+renderAt :: Fold -> Prec -> Display -> [Piece]
+renderAt fold prec (Display at shape) = renderShape fold prec at shape
+
+-- | Draw one node. **The 'Address' is the node's own**, which 'AFunction'
+-- needs and no other case does: whether a \(\Pi\) prints as an arrow is
+-- whether its binder occurs, and an occurrence names the node that binds it,
+-- so the question is answerable exactly here.
+renderShape :: Fold -> Prec -> Address -> Shape -> [Piece]
+renderShape fold prec at shape = case shape of
   -- **A word that reaches nothing is marked, and the mark is ours to pick** --
   -- his ruling of 2026-11-20. The view hands over a flag precisely so a
   -- frontend can style this rather than find a character in the text; a
-  -- dagger is the plainest thing a terminal can do with it.
-  AVariable name reach _ -> str (name <> mark reach)
-  AGlobal name levels -> str (name <> levelArgs levels)
-  AUniverse lvl -> str lvl
-  ALiteral text -> str text
+  -- dagger is the plainest thing a terminal can do with it, matching the
+  -- engine's own printer (`Thena.Render.mark`).
+  AVariable name reach _ -> plain (name <> mark reach)
+  AGlobal name levels -> plain (name <> levelArgs levels)
+  AUniverse lvl -> plain lvl
+  ALiteral text -> plain text
   -- Application is left associative, so the function side needs no brackets
   -- for another application -- but it does for everything that extends to
   -- the right, which is what `~r3fp9` was: an 'AnElimination' standing here
   -- drew as @elim … tgt arg@ and the core grammar refuses that outright.
   AnApplication f a ->
-    parensIf (prec > AtApp) (renderAt fold AtApp f <+> str " " <+> renderAt fold AtAtom a)
-  AFunction b body ->
-    parensIf (prec > AtTop) $
-      str ("(" <> bindingName b <> " : ") <+> renderAt fold AtTop (bindingType b)
-        <+> str ") -> " <+> renderAt fold AtTop body
+    parensIf (prec > AtApp) (renderAt fold AtApp f <> plain " " <> renderAt fold AtAtom a)
+  -- **A function type whose binder is never mentioned draws as an arrow** --
+  -- `~qh8vw`. 'Thena.View.Core.AFunction' says outright that this one is the
+  -- editor's -- /"whether it prints as an arrow is the editor's ... and
+  -- occurrences carry their binder, so the editor can see it without being
+  -- told"/ -- and until now we never asked. Every argument drew its binder,
+  -- so an argument the statement never named drew the word the engine mints
+  -- for a nameless one: the goals pane read
+  -- @(T : Type\8320) -> (_ : T) -> (_1 : T) -> T@ beside a repl pane reading
+  -- @\8704 (T : Type\8320) -> T -> T -> T@ for the same type. 'Thena.Render'
+  -- is the reference (`~kq45n`) and it collapses this case.
+  --
+  -- **And a run of them is ONE @\8704@ with a group apiece — his ruling,
+  -- 2026-11-20 (`~fhqj6`):** /"I like the @\8704@ so let's print it in other
+  -- panes too."/ Until then the panes wrote the binder groups with no keyword
+  -- at all, so the same type read @(T : Type\8320) -> T -> T@ in the goals
+  -- pane and @\8704 (T : Type\8320) -> T -> T@ at the prompt. 'chainBinders'
+  -- is the run; 'Thena.Render.chainPi' is the reference it mirrors, including
+  -- that a non-dependent 'AFunction' **ends** the run rather than joining it.
+  AFunction b body
+    | mayMention at body ->
+        parensIf (prec > AtTop) $
+          plain "\8704 " <> chainBinders fold [binderGroup fold b] body
+    | otherwise ->
+        parensIf (prec > AtTop) $
+          renderAt fold AtApp (bindingType b) <> plain " -> " <> renderAt fold AtTop body
   AnAbstraction b body ->
     parensIf (prec > AtTop) $
-      str ("\\" <> bindingName b <> " : ") <+> renderAt fold AtTop (bindingType b)
-        <+> str " . " <+> renderAt fold AtTop body
+      plain ("\\" <> bindingName b <> " : ") <> renderAt fold AtTop (bindingType b)
+        <> plain " . " <> renderAt fold AtTop body
   ALet b val body ->
     parensIf (prec > AtTop) $
-      str (bindingName b <> " = ") <+> renderAt fold AtTop val
-        <+> str " : " <+> renderAt fold AtTop (bindingType b)
-        <+> str " . " <+> renderAt fold AtTop body
+      plain (bindingName b <> " = ") <> renderAt fold AtTop val
+        <> plain " : " <> renderAt fold AtTop (bindingType b)
+        <> plain " . " <> renderAt fold AtTop body
   -- A saturated former is a spine and brackets like one: bare on a function
   -- side, bracketed as an argument. An unsaturated one is a bare name.
   AFormer name levels args
-    | null args -> str (name <> levelArgs levels)
+    | null args -> plain (name <> levelArgs levels)
     | otherwise ->
         parensIf (prec > AtApp)
-          (hBox
-            (str (name <> levelArgs levels)
-              : map (\a -> str " " <+> renderAt fold AtAtom a) args))
+          (concat
+            (plain (name <> levelArgs levels)
+              : map (\a -> plain " " <> renderAt fold AtAtom a) args))
   -- **The keyword, the levels and a parenthesis per group — his ruling,
   -- 2026-10-20 (`~23wfh`, `~9wcpr`):** /"We print exactly what engine gives
   -- us… TUI literally follows what engine gives and doesn't invent lies in
@@ -131,21 +311,21 @@ renderShape fold prec shape = case shape of
   -- read as @()@ is the engine's question and he has taken it (`~2jjqc`).
   AnElimination eliminator levels params motive methods indices target ->
     parensIf (prec > AtTop) $
-      hBox
-        [ str ("elim " <> eliminator <> levelArgs levels)
-        , str " " <+> group params
-        , str " " <+> renderAt fold AtAtom motive
-        , str " " <+> group methods
-        , str " " <+> group indices
-        , str " " <+> renderAt fold AtAtom target
+      concat
+        [ plain ("elim " <> eliminator <> levelArgs levels)
+        , plain " " <> group params
+        , plain " " <> renderAt fold AtAtom motive
+        , plain " " <> group methods
+        , plain " " <> group indices
+        , plain " " <> renderAt fold AtAtom target
         ]
     where
       -- A group is always parenthesised and never elided, so a slot's position
       -- is readable off the text. 'Thena.Render'\'s @atoms@, exactly.
       group ds =
-        str "("
-          <+> hBox (intersperse (str " ") (map (renderAt fold AtAtom) ds))
-          <+> str ")"
+        plain "("
+          <> concat (intersperse (plain " ") (map (renderAt fold AtAtom) ds))
+          <> plain ")"
   -- MS8 phase 149 added the node; **this is a placeholder the engine track
   -- wrote to keep the tree compiling, and how a trusted term should look is
   -- yours** -- see `.jalivert/NOTES.md`. The two types are both here on purpose:
@@ -153,19 +333,19 @@ renderShape fold prec shape = case shape of
   -- still load-bearing.
   ATrusted claimed actual body ->
     parensIf (prec > AtApp) $
-      hBox
-        (str "trusted"
-          : map (\a -> str " " <+> renderAt fold AtAtom a) [claimed, actual, body])
-  ADangling n -> str ("#" <> show n)
-  AnElision -> str "…"
+      concat
+        (plain "trusted"
+          : map (\a -> plain " " <> renderAt fold AtAtom a) [claimed, actual, body])
+  ADangling n -> plain ("#" <> show n)
+  AnElision -> plain "…"
   ARegion inner -> renderRegion fold inner
   AnObjectTerm lang _prod items ->
-    str (lang <> "`") <+> hBox (map (renderObjectItem fold True) items) <+> str "`"
-  AToken text -> str text
+    plain (lang <> "`") <> objectBody fold True items <> plain "`"
+  AToken text -> plain text
 
-parensIf :: Bool -> Widget n -> Widget n
-parensIf False w = w
-parensIf True w = str "(" <+> w <+> str ")"
+parensIf :: Bool -> [Piece] -> [Piece]
+parensIf False ps = ps
+parensIf True ps = plain "(" <> ps <> plain ")"
 
 -- | A name's level arguments, written the way 'Thena.Syntax.Print.levelArgs'
 -- writes them.
@@ -178,35 +358,121 @@ levelArgs :: [String] -> String
 levelArgs [] = ""
 levelArgs ls = " {" <> unwords ls <> "}"
 
+-- | **One @\8704@'s binder groups, and everything after them** — `~fhqj6`.
+--
+-- The accumulator is built in reverse, the way 'Thena.Render.chainPi' builds
+-- its own: each dependent 'AFunction' in the run contributes @(x : T)@ and
+-- hands on its body, and the first thing that is not one closes the run with
+-- @->@ and is drawn at 'AtTop'. **A non-dependent 'AFunction' is such a
+-- thing**, so @\8704 (T : Type\8320) -> T -> T@ keeps one quantifier and the
+-- arrows after it, rather than printing a quantifier per binder.
+chainBinders :: Fold -> [[Piece]] -> Display -> [Piece]
+chainBinders fold acc d@(Display at shape) = case shape of
+  AFunction b body
+    | mayMention at body -> chainBinders fold (binderGroup fold b : acc) body
+  _ -> concat (intersperse (plain " ") (reverse acc)) <> plain " -> " <> renderAt fold AtTop d
+
+-- | One binder group, @(x : T)@ — the shape 'Thena.Render' writes, and the
+-- only place a bound name and its type are drawn together.
+binderGroup :: Fold -> Binding -> [Piece]
+binderGroup fold b =
+  plain ("(" <> bindingName b <> " : ") <> renderAt fold AtTop (bindingType b) <> plain ")"
+
+-- | May the binder standing at this address be mentioned anywhere in this
+-- subtree?
+--
+-- **Every occurrence carries the address of the node that binds it**
+-- ('Thena.View.Core.AVariable'), so this is a search for one address and not a
+-- scope computation: nothing here has to know how binding works, and a
+-- shadowing inner binder is a different node with a different address.
+--
+-- **It descends through a binding's type as well as its body**, because
+-- @(A : Type\8320) -> (p : F A) -> B@ mentions @A@ in a type and nowhere else;
+-- an arrow there would take away the name the reader has to write.
+--
+-- **An 'AnElision' answers 'True', and that is the whole reason this is /may/
+-- rather than /does/.** The budget stopped there, so the occurrence may be
+-- inside what was not built; drawing the binder over a subtree we cannot see
+-- shows a name that is in scope, where the arrow would assert it is unused.
+mayMention :: Address -> Display -> Bool
+mayMention binder = go
+  where
+    go (Display _ shape) = case shape of
+      AVariable _ _ a -> a == Just binder
+      AGlobal {} -> False
+      AUniverse {} -> False
+      ALiteral {} -> False
+      AnApplication f a -> go f || go a
+      AFunction b body -> go (bindingType b) || go body
+      AnAbstraction b body -> go (bindingType b) || go body
+      ALet b val body -> go (bindingType b) || go val || go body
+      AFormer _ _ args -> any go args
+      AnElimination _ _ params motive methods indices target ->
+        any go params || go motive || any go methods || any go indices || go target
+      ATrusted claimed actual body -> go claimed || go actual || go body
+      ADangling {} -> False
+      AnElision -> True
+      ARegion d -> go d
+      AnObjectTerm _ _ items -> any item items
+      AToken {} -> False
+    item it = case it of
+      ObjectText {} -> False
+      ObjectToken d -> go d
+      ObjectChild _ d -> go d
+
 -- | 'ARegion' always wraps an 'AnObjectTerm' — the fold decision is made
 -- once, here, and handed down to every item inside as the `expanded` flag,
 -- so a nested inline child never re-derives it.
-renderRegion :: Fold -> Display -> Widget n
+renderRegion :: Fold -> Display -> [Piece]
 renderRegion fold (Display at shape) = case shape of
   AnObjectTerm lang _prod items
-    | expanded  -> str (lang <> "`") <+> body <+> str "`"
-    | otherwise -> withAttr foldAttr body
-    where body = hBox (map (renderObjectItem fold expanded) items)
-  other -> renderShape fold AtTop other
+    | expanded  -> plain (lang <> "`") <> body <> plain "`"
+    | otherwise -> inAttr foldAttr body
+    where body = objectBody fold expanded items
+  other -> renderShape fold AtTop at other
   where
     expanded = expandedAt fold at
 
-renderObjectItem :: Fold -> Bool -> ObjectItem -> Widget n
+-- | **A production's items, with ONE SPACE between consecutive ones** —
+-- `~mxhfj`, his report of 2026-11-12: /"There are no spaces between the
+-- identifiers. Instead of @n value@ it's @nvalue@."/
+--
+-- **The separator is the frontend's to supply and the engine has already
+-- chosen it.** 'Thena.View.Core.objectItems' hands over a production's
+-- terminals and slots in written order and deliberately joins them with
+-- nothing — deciding that is a frontend's business. The engine's own printer
+-- decides it in 'Thena.Language.Build.laid', with
+-- @intercalate [Written " "] css@ over exactly the same one-entry-per-grammar-item
+-- list. **So this is not a spacing rule of ours; it is the prompt's rule,
+-- matched.** The test is that @:infer@ and the pane now agree about one term.
+--
+-- **Uniform, with no exceptions, because `laid` has none.** A grammar's
+-- terminals are single tokens and never carry spaces of their own, so there is
+-- no pair this doubles.
+--
+-- **Nesting needs nothing extra.** An inline child ('ObjectChild' 'False') is
+-- one item of its parent and is spaced as one, while its own items are spaced
+-- by this same function one level down — which is exactly how 'laid' recurses
+-- through 'go'.
+objectBody :: Fold -> Bool -> [ObjectItem] -> [Piece]
+objectBody fold expanded = intercalate (plain " ") . map (renderObjectItem fold expanded)
+
+renderObjectItem :: Fold -> Bool -> ObjectItem -> [Piece]
 renderObjectItem fold expanded item = case item of
-  ObjectText t -> str t
-  ObjectToken d -> renderDisplay fold d
+  ObjectText t -> plain t
+  ObjectToken d -> displayPieces fold d
   ObjectChild True d
-    | expanded  -> str "${" <+> renderDisplay fold d <+> str "}"
-    | otherwise -> withAttr spliceAttr (renderDisplay fold d)
+    | expanded  -> plain "${" <> displayPieces fold d <> plain "}"
+    | otherwise -> inAttr spliceAttr (displayPieces fold d)
   ObjectChild False d -> renderInline fold expanded d
 
 -- | More of the same literal, inline — no tag of its own (`ARegion` never
 -- wraps this case), so the enclosing region's `expanded` flag just carries
 -- through unchanged.
-renderInline :: Fold -> Bool -> Display -> Widget n
+renderInline :: Fold -> Bool -> Display -> [Piece]
 renderInline fold expanded (Display _ (AnObjectTerm _ _ items)) =
-  hBox (map (renderObjectItem fold expanded) items)
-renderInline fold _ d = renderDisplay fold d
+  objectBody fold expanded items
+renderInline fold _ d = displayPieces fold d
 
 -- | The development's chain, one line per link, a guess's own body indented
 -- beneath it. '>' marks the focused link — 'linkFocus', not a computed
@@ -221,45 +487,164 @@ renderLink fold depth (LinkView _at focus shape) =
     _  -> vBox (line : nested)
   where
     marker = if focus then "> " else "  "
-    line = padLeft (Pad (2 * depth)) (str marker <+> renderLinkShape fold shape)
+    -- | **The marker is a fixed column beside the flow, not a piece inside
+    -- it** — so the term's continuation lines align under the term rather
+    -- than under the marker, and an unfocused link keeps its indent. Putting
+    -- it inside was tried and measured: an unfocused marker is two spaces,
+    -- 'fill' drops a leading space at a line start (a break happens *at* the
+    -- space), and every unfocused link lost its step and lined up with the
+    -- focused one.
+    line = padLeft (Pad (2 * depth)) (str marker <+> flow (linkPieces fold shape))
     nested = case shape of
       AGuessLink {guessBody = body} -> map (renderLink fold (depth + 1)) body
       _ -> []
 
-renderLinkShape :: Fold -> LinkShape -> Widget n
-renderLinkShape fold shape = case shape of
-  AnAssumption name ty -> str ("assume " <> name <> " : ") <+> renderDisplay fold ty
+linkPieces :: Fold -> LinkShape -> [Piece]
+linkPieces fold shape = case shape of
+  AnAssumption name ty -> plain ("assume " <> name <> " : ") <> displayPieces fold ty
   ADefinition name ty val ->
-    str ("let " <> name <> " : ") <+> renderDisplay fold ty <+> str " = " <+> renderDisplay fold val
+    plain ("let " <> name <> " : ") <> displayPieces fold ty <> plain " = " <> displayPieces fold val
   AClaimLink name ty blocked ->
-    str ("? " <> name <> " : ") <+> renderDisplay fold ty <+> str (blockedSuffix blocked)
+    plain ("? " <> name <> " : ") <> displayPieces fold ty <> plain (blockedSuffix blocked)
   AGuessLink name ty pure' blocked _body ->
-    str ("guess " <> name <> " : ") <+> renderDisplay fold ty
-      <+> str (impureSuffix pure' <> blockedSuffix blocked)
-  AQuantifier name ty -> str ("forall " <> name <> " : ") <+> renderDisplay fold ty
-  APending c -> renderConstraint fold c
-  AResult d -> renderDisplay fold d
+    plain ("guess " <> name <> " : ") <> displayPieces fold ty
+      <> plain (impureSuffix pure' <> blockedSuffix blocked)
+  AQuantifier name ty -> plain ("forall " <> name <> " : ") <> displayPieces fold ty
+  APending c -> constraintPieces fold c
+  AResult d -> displayPieces fold d
   where
     blockedSuffix b = if b then " (blocked)" else ""
     impureSuffix p = if p then "" else " (impure)"
 
-renderConstraint :: Fold -> ConstraintView -> Widget n
-renderConstraint fold (ConstraintView _xi lhs rhs ty) =
-  renderDisplay fold lhs <+> str " =?= " <+> renderDisplay fold rhs <+> str " : " <+> renderDisplay fold ty
+constraintPieces :: Fold -> ConstraintView -> [Piece]
+constraintPieces fold (ConstraintView _xi lhs rhs ty) =
+  displayPieces fold lhs
+    <> plain " =?= "
+    <> displayPieces fold rhs
+    <> plain " : "
+    <> displayPieces fold ty
 
--- | "Goal" means an open claim in the development, nothing more — no kernel
--- metas view exists to ask instead. Guesses branch, so this recurses into
--- their own bodies the same way 'renderDevelopment' does.
-renderGoals :: Fold -> [LinkView] -> Widget n
-renderGoals fold links = case goalsOf links of
-  [] -> str " "
-  gs -> vBox gs
+-- | **A goal is a hole or a guess, and both are drawn here** — his instruction
+-- of 2026-11-19, and the engine's 'Thena.View.Goals.goalsView' is what makes it
+-- possible to obey: the flattening, the order and the hole\/guess distinction
+-- are its answers and are not worked out again here.
+--
+-- **Why this used to show one goal and then none.** It walked 'LinkView' and
+-- recursed /through/ a guess into its body without listing the guess — so
+-- @attack@ on @∀ (T : Type) -> T -> T@, which turns the root into a guess, hid
+-- the thing it had just made. That was his question 10 and the engine answered
+-- it by giving a goal list a view of its own.
+--
+-- **The word after the marker is a word he can type** — phase 324 binds every
+-- goal at the prompt under the identifier the development prints it by, so a
+-- row reading @? id1 : T@ is reached by @goto id1@. Showing it is the whole of
+-- his first ask; it was already the string the development printed, and what
+-- changed underneath is that it now denotes something.
+--
+-- **Three things are said about a goal, each the same way the development
+-- pane says it**: @>@ marks the goal the cursor stands on ('developmentText''s
+-- own marker), @(guess)@ distinguishes a guess from a hole, and @(blocked)@ is
+-- 'linkPieces'\' suffix unchanged — something later still mentions it, which is
+-- why @abandon@ would refuse. **Both tags follow the type** — his ruling of
+-- 2026-11-20, see 'goalPieces'.
+renderGoals :: Fold -> [GoalView] -> Widget n
+renderGoals _ [] = str " "
+renderGoals fold gs = vBox (map row gs)
   where
-    goalsOf = concatMap goalOf
-    goalOf (LinkView _at _focus shape) = case shape of
-      AClaimLink {} -> [renderLinkShape fold shape]
-      AGuessLink {guessBody = body} -> goalsOf body
-      _ -> []
+    -- **The marker is a fixed column beside the flow**, for the reason
+    -- 'renderLink' records and measured: inside the flow an unfocused marker
+    -- is two spaces, and a break at a space drops it.
+    row g = str (goalMarker g) <+> flow (goalPieces fold g)
+
+-- | One goal's row without its marker, shared by the widget and 'goalTexts' so
+-- the screen and what Jev is told cannot drift — the same pairing
+-- 'linkPieces' and 'developmentText' already have.
+--
+-- **Every tag sits after the type, @(guess)@ included** — his ruling of
+-- 2026-11-20, and his reason was alignment: the words up to the colon are then
+-- the same shape on every row, hole or guess. It replaces an earlier placement
+-- beside the word, taken because a wrapping type can push a trailing tag off
+-- the first line; he weighed that and preferred the column. The order is
+-- 'linkPieces'\' — what the goal *is* before what is standing in its way, as
+-- @(impure)@ comes before @(blocked)@ there.
+goalPieces :: Fold -> GoalView -> [Piece]
+goalPieces fold g =
+  plain ("? " <> goalViewVar g <> " : ")
+    <> displayPieces fold (goalViewType g)
+    <> plain (kind <> blocked)
+  where
+    kind = case goalViewKind g of
+      AHole -> ""
+      AGuess -> " (guess)"
+    blocked = if goalViewBlocked g then " (blocked)" else ""
+
+goalMarker :: GoalView -> String
+goalMarker g = if goalViewFocus g then "> " else "  "
+
+-- | The same words the term drawers above draw, as plain text — for a reader
+-- that is not the screen. `~d4qvm`'s only use is Jev's request state, which is
+-- JSON and has nowhere to put an attribute.
+--
+-- **Always 'NoFold', and that is not a default being left alone.** A fold is a
+-- reading aid for a person — it hides a literal's innards behind the literal —
+-- and the whole point of handing a term to a model is that it reads the
+-- innards. Passing the live 'Fold' here would hide from Jev exactly the part
+-- it is being asked about, and it would make the request depend on whether he
+-- happened to have the fold toggled on.
+displayText :: Display -> String
+displayText = concatMap pieceText . displayPieces NoFold
+
+-- | One link's own line, without its indent or marker.
+linkText :: LinkShape -> String
+linkText = concatMap pieceText . linkPieces NoFold
+
+-- | The development as lines, a guess's body indented beneath it and the
+-- focused link marked — 'renderDevelopment''s shape with the widget taken off,
+-- and deliberately the same two-space step, so that what a model is told and
+-- what he is looking at are the same picture.
+developmentText :: [LinkView] -> [String]
+developmentText = concatMap (go 0)
+  where
+    go depth (LinkView _at focus shape) =
+      (replicate (2 * depth) ' ' <> marker <> linkText shape) : nested
+      where
+        marker = if focus then "> " else "  "
+        nested = case shape of
+          AGuessLink {guessBody = body} -> concatMap (go (depth + 1)) body
+          _ -> []
+
+-- | The goals one line each, guesses included — 'renderGoals' over the same
+-- list, as text. Flat: a goal is a goal wherever it sits, and the indentation
+-- that locates it is 'developmentText''s job.
+--
+-- **This is `~d4qvm`, Jev's request state, so the word matters more here than
+-- on screen**: it is what lets a hint say /goto id1/ rather than only name the
+-- goal it means. Guesses were missing from it for the same reason they were
+-- missing from the pane.
+goalTexts :: [GoalView] -> [String]
+goalTexts = map (\g -> goalMarker g <> concatMap pieceText (goalPieces NoFold g))
+
+-- | **A rule's head tests, in one line** — what the rule's own clause
+-- requires of the situation before its body runs, which is the nearest thing
+-- the system has to /this rule is for a goal of this shape/.
+--
+-- **It is derived and that is the whole point — `~czz2h`.** The knowledge
+-- Jev was short of is which rule opens which shape of goal, and the only
+-- places it is written down are a rule's head and its signature. A sentence
+-- of English saying the same thing was measured to work and **ruled out by
+-- him, 2026-11-23**, because nothing would keep it true: /"we will not keep a
+-- side-car kind of source of the truth. Nobody will be able to remember to
+-- keep it up to date."/ A head test cannot go stale — it is the rule.
+--
+-- Empty when the head is irrefutable, which is most helper rules: a clause
+-- that tests nothing says nothing about the situation, and an empty string is
+-- what the caller leaves out.
+ruleHeadText :: [TestView] -> String
+ruleHeadText = unwords . map one
+  where
+    one t = case testViewOperands t of
+      [] -> testViewWord t
+      ops -> testViewWord t <> " " <> unwords (map renderOperand ops)
 
 renderMachineView :: MachineView -> [String]
 renderMachineView (MachineView pc env stack) =
@@ -309,6 +694,16 @@ renderSkeleton skel = case skel of
 renderValue :: ValueView -> String
 renderValue v = case v of
   ValText t -> show t
+  -- A name prints bare where 'ValText' prints quoted, and that contrast is
+  -- the whole of the case: in an @env@ pane @w = "zero"@ is a piece of text
+  -- and @w = Nat.zero@ is a name. 'Thena.Render.renderValue' makes the same
+  -- distinction, and `~g482j` is the entry that asked for it — a name value
+  -- used to fall off the end of this @case@ and draw as an @Int@.
+  --
+  -- **Drawn as it arrives, which is dotted and whole** ('nameDotted'). The
+  -- shortest-ending policy is over terms, and a bare name value has no term
+  -- around it to be standing in, so there is no scope to shorten against.
+  ValName s -> s
   ValInt n -> show n
   ValChar c -> c
   ValBool b -> if b then "true" else "false"
@@ -332,18 +727,23 @@ renderPlain (Display _ shape) = case shape of
   ALiteral text -> text
   AnApplication f a -> renderPlain f <> " " <> renderPlain a
   ARegion (Display _ (AnObjectTerm lang _ items)) ->
-    lang <> "`" <> concatMap plainItem items <> "`"
-  AnObjectTerm lang _ items -> lang <> "`" <> concatMap plainItem items <> "`"
+    lang <> "`" <> plainBody items <> "`"
+  AnObjectTerm lang _ items -> lang <> "`" <> plainBody items <> "`"
   AToken text -> text
   AnElision -> "…"
   ADangling n -> "#" <> show n
   _ -> "…"
   where
+    -- | The same one space 'objectBody' puts between items, for the machine
+    -- pane's plain text — `~mxhfj`. **Both paths or neither**: a term that
+    -- reads correctly in the proof-term pane and runs together in the machine
+    -- pane is the same defect, half fixed.
+    plainBody = intercalate " " . map plainItem
     plainItem it = case it of
       ObjectText t -> t
       ObjectToken d -> renderPlain d
       ObjectChild True d -> "${" <> renderPlain d <> "}"
-      ObjectChild False (Display _ (AnObjectTerm _ _ items)) -> concatMap plainItem items
+      ObjectChild False (Display _ (AnObjectTerm _ _ items)) -> plainBody items
       ObjectChild False d -> renderPlain d
 
 -- | The mark a word that reaches nothing carries here.
