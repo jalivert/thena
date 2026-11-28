@@ -22,6 +22,14 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
+    # A green run is nine to sixteen minutes, build included. Without a ceiling
+    # a stalled runner spends GitHub's own, which is six hours -- pull request
+    # #17 did exactly that on 2026-11-28: `thena-test` printed 3,270 of its
+    # 3,561 results and then went silent for five hours and forty-five minutes
+    # with the process still alive. Forty-five minutes is three times the
+    # longest honest run, so this cannot fail a slow one.
+    timeout-minutes: 45
+
     env:
       # The example corpus is behind the `examples` flag so that an ordinary push
       # does not pay its ~70 s, and so that it can neither pass silently nor be
@@ -79,5 +87,14 @@ jobs:
       # cabal hides test output otherwise and the run is useless when it is red.
       # On a pull request this includes `thena-examples`, which loads the whole
       # numbered series in one session and proves its headline theorems.
+      #
+      # --timeout names the test that stops instead of leaving a silent process.
+      # tasty prints its results in tree order and blocks on the first one that
+      # has not finished, so a suite that freezes tells you nothing about where:
+      # #17's log ends on a group heading whose five tests all cost zero
+      # milliseconds in the run before it. With this, that run fails as
+      # `Timed out after 900s` against the test that did not come back.
+      # The slowest honest single test is `every numbered example loads, in
+      # order` at 143 s in CI and 149 s here, so the headroom is six-fold.
       - name: Run tests
-        run: cabal test all --test-show-details=direct $CORPUS
+        run: cabal test all --test-show-details=direct --test-options=--timeout=900s $CORPUS
