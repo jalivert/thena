@@ -51,6 +51,7 @@ import Thena.Instral.Ops
   , Name
   , Op (..)
   , Operand (..)
+  , RegionBit (..)
   , Rule (..)
   , Pattern (..)
   , Skeleton (..)
@@ -1056,10 +1057,15 @@ holesOf sk = case sk of
 -- | …and its type when nothing constrains it.
 operandType :: [(Name, Local)] -> Site -> Operand -> St -> (Ty, St)
 operandType ctx si o st = case o of
-  -- **An object term is a 'TCore'**, and its holes are checked at the slots'
-  -- types (MS6 phase 104c) — the same table the pattern side reads.
-  ObjectOf sk ->
-    (TCore, foldl (\k (slot, o') -> operandAgainst ctx si (slotType slot) o' k) st (holesOf sk))
+  -- **An object region is a 'TSurface' and every splice in it is one too**
+  -- (MS6 phase 104c, retyped at MS13 phase 364 by his ruling of 2026-12-01). It
+  -- denotes the unparsed region a surface term denotes, and a splice there is a
+  -- written term whatever slot it stands at — so the slot table the pattern side
+  -- reads has nothing to say here.
+  ObjectRegion _ _ bits ->
+    ( TSurface
+    , foldl (\k o' -> operandAgainst ctx si TSurface o' k) st
+            [ o' | RegionSplice o' <- bits ] )
   Ref n -> case lookup n ctx of
     Just l  -> useOf l st
     -- 'Thena.Rules.validate' has already refused an unbound name

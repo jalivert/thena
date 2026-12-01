@@ -82,7 +82,6 @@ import Thena.Instral.Ops
   , Rule (..)
   , Origin (..)
   , Pattern (..)
-  , Skeleton (..)
   , CoreP (..)
   , LevelP (..)
   , ComponentP (..)
@@ -100,7 +99,7 @@ import Thena.Instral.Ops
   , produces
   )
 import Thena.Surface.Concrete
-  ( Analysis (..), Plicity (..), Surface (..), SurfaceArg (..)
+  ( Analysis (..), ObjectPiece (..), Plicity (..), Surface (..), SurfaceArg (..)
   , SurfaceBinder (..), SurfacePattern (..), blocksIn
   )
 import qualified Thena.Surface.Zipper as Zipper
@@ -2126,13 +2125,21 @@ operandOf rd g i w o = case o of
   -- Corners are the other spelling of a @core@ region, and land in the
   -- same place: unresolved, because a rule base is read before there is
   -- anything to resolve against.
-  -- **A term of a declared object language** (MS6 phase 104c). Parsed here,
-  -- where every other region is parsed, and built into the constructor
-  -- application it denotes — an ordinary 'Thena.Core.Term.Core', because that
-  -- is what an object term is (@ms6\/SPEC.md@ §8).
+  -- **A term of a declared object language** (MS6 phase 104c, rebuilt at MS13
+  -- phase 364 by his ruling of 2026-12-01). It becomes the same unparsed
+  -- 'Thena.Surface.Concrete.SurfaceObject' node that surface text becomes, so
+  -- @elaborate LC\`identity\`@ is the line that works and building an object term
+  -- goes through elaboration like any other surface term.
+  --
+  -- **THE PARSE STAYS, AS A CHECK, AND THE TREE IS THROWN AWAY.** A syntax error
+  -- in an embedded term still arrives with every other syntax error rather than
+  -- when a rule happens to run, and a region that reads as something other than
+  -- a term is still refused when the base loads. What it cannot be is the
+  -- /reading/: a rule base is read with the grammars it was read with, and the
+  -- text is written against the session's.
   --
   -- **With no splices it is a value and becomes one now**; with splices it is a
-  -- small expression, exactly as a list literal is, and is assembled when the
+  -- small expression, exactly as a list literal is, and is put together when the
   -- operand is read.
   RawRegion tag prod src | Right gr <- objectGrammar rd tag ->
     case prod of
@@ -2141,10 +2148,10 @@ operandOf rd g i w o = case o of
         Left why -> Left (ObjectRegionUnparsed g i tag src why)
         Right tree -> case skeletonOf (readingGrammars rd) (map Ref names) tree of
           Left e -> Left (ObjectRegionNotATerm g i tag e)
-          -- **With no splices the term is known now**, so it is a value and
+          -- **With no splices the node is known now**, so it is a value and
           -- not an expression — the same line 'ListOf' draws.
-          Right sk | null names -> Lit . VTerm <$> assembled g i tag sk
-                   | otherwise  -> Right (Op.ObjectOf sk)
+          Right _ | null names -> Right (Lit (VSurface (rootedAt (SurfaceObject tag prod [ObjectText src]))))
+                  | otherwise  -> Right (Op.ObjectRegion tag prod (regionBits pieces names))
     where (pieces, names) = regionPieces src
   -- **Two grammars answering one word is a refusal**, and it is said here
   -- rather than left to fall through to the built-in tags below: @core@ and
@@ -2164,16 +2171,29 @@ operandOf rd g i w o = case o of
         Right r -> Right (Lit (VRaw r))
     _ -> Left (NoSuchTag g i tag)
 
--- | A skeleton with no holes, as the term it is.
+-- | A region's pieces as the bits an operand carries (MS13 phase 364): runs of
+-- text, and a splice for each @${x}@ in the order they were written.
 --
--- **Only reachable when the region had no splices**, which is why the hole
--- case is an error rather than a parameter: a hole means an operand, and an
--- operand is not a term until the machine reads it.
-assembled :: GlobalName -> Int -> String -> Skeleton Operand -> Either RuleError Core
-assembled g i tag sk = case sk of
-  SNode nm kids -> foldl App (Global nm []) <$> traverse (assembled g i tag) kids
-  SLit l        -> Right (Primitive l)
-  SHole _ _     -> Left (ObjectRegionNotATerm g i tag (Incomplete tag))
+-- **It reads 'Thena.Language.Earley.regionPieces'\' answer rather than the text
+-- again**, so there is still exactly one reader of what a region's written form
+-- means — which is the whole point of that function living where it does. A
+-- placeholder goes back to the character it came from, and 'Earley.pieces' maps
+-- it to a placeholder again when the region is parsed for real.
+regionBits :: [Earley.Piece] -> [Name] -> [Op.RegionBit]
+regionBits ps0 names = go "" ps0
+  where
+    go acc ps = case ps of
+      [] -> text acc []
+      Earley.Char c : rest -> go (c : acc) rest
+      Earley.Placeholder : rest -> go (Earley.placeholderChar : acc) rest
+      -- **The @k@th splice takes the @k@th name**, which is the numbering
+      -- 'Earley.regionPieces' hands back; a 'Splice' it did not number cannot
+      -- arise, and the fallback keeps this total rather than inventing one.
+      Earley.Splice k : rest -> text acc (splice k : go "" rest)
+    splice k = Op.RegionSplice (Ref (case drop k names of { n : _ -> n; [] -> "" }))
+    text acc rest = case reverse acc of
+      "" -> rest
+      t  -> Op.RegionText t : rest
 
 -- | The installed grammar a tag names, resolved by the walk (MS6 phase 104c).
 --

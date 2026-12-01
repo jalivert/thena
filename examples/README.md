@@ -15,7 +15,7 @@ to the file.
 | `Stlc01Syntax.thena` | A token class; `Ty` and `LC` declared as grammars; terms written in their own notation; `${…}` splices; `LC[var]`; generated substitution, with capture avoidance, simultaneity and free variables proved by `refl` |
 | `Stlc02Contexts.thena` | A `context` block; its lookup relation `x : T ∈ Γ`; lookups proved with `extend-here` and `extend-there-extend`; a disequality `x ≠ f` proved with no axiom; why a shadowed binding cannot be reached |
 | `Stlc03TypingAndReduction.thena` | Typing, values and call-by-value reduction as `judgment` blocks in paper notation; a named premise; `E[x->N]` in a rule; typing derivations stated as judgment literals; reduction steps whose right-hand side the kernel computes by substitution, one of them capture-avoiding |
-| `Stlc04TakingTermsApart.thena.rules` | A rule base that matches `LC` terms in their own notation (`LC[app]`( ${f} ${a} )``) and builds them (`LC`( ${t} ${t} )``) |
+| `Stlc04TakingTermsApart.thena.rules` | A rule base that matches `LC` terms in their own notation (`LC[app]`( ${f} ${a} )``) and builds them by elaborating one (`elaborate LC`( ${t} ${t} )``) |
 | `Stlc05GroupingBySplicing.thena` | A language with no parentheses, where `f a b` reads two ways; a splice as a group (`` Ex`${Ex`f a`} b` ``), to any depth; a name or a computation spliced in as a group; the splices `09` shows the printer writing for itself |
 | `Stlc06MoreJudgments.thena` | Many steps as a judgment built on `step`, with a two-step run; the annotated tier (`rule … where ∀ … ->`) ranging over a derivation; a swap by simultaneous substitution with Redex-style subscripts (`x_1`, `x_2`) beside the sequential version that gets it wrong; a premise continued onto a second line |
 | `Stlc07Preservation.thena` | **Preservation for STLC, for closed terms** — the milestone's goal. A proof about the substitution Thena generated in 01, following its `String.dec` decisions: weakening, free variables, why no binder is renamed, the substitution lemma over a whole map, inversion, preservation. Ends by typing a reduct through `preservation` |
@@ -127,7 +127,7 @@ data halts : LC -> Type₀ where
 thena spine> :parse Ex f a b
 in Ex`f a b`: this term parses two ways, as juxt(ref(f), juxt(ref(a), ref(b))) and as juxt(juxt(ref(f), ref(a)), ref(b))
 
-thena spine> describe LC`( λ x : ι . x )`
+thena spine> do t = resolve-name "identity" ; describe t
 a function binding x
 
 thena spine> :theorem w : LC

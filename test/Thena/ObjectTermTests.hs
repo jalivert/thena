@@ -39,6 +39,8 @@ import Thena.Instral.Ops
   , operandIn
   )
 import Thena.Rules (RuleBase (..))
+import Thena.Surface.Concrete (ObjectPiece (..), Surface (..))
+import Thena.Surface.Zipper (focus, rootedAt)
 import Thena.Files (loadProofFile, rulesPath, startingSession)
 
 tests :: TestTree
@@ -370,25 +372,42 @@ matching io =
 
 -- ---------------------------------------------------------------------------
 
+-- | __What an operand builds is a SURFACE term — his ruling of 2026-12-01__
+-- (MS13 phase 364). It built a 'Thena.Core.Term.Core' outright until then, which
+-- is what made @elaborate LC`identity`@ — the canonical way to put a written
+-- term into a proof — refuse the one notation it should accept.
+--
+-- **The node is the one surface text produces**: the region unparsed, with the
+-- language, the production if one was written, and the text split at its
+-- splices. The grammar is asked for at elaboration, where a module's own region
+-- asks for it, so the reading is made against the session's grammars and not the
+-- base's.
 building :: IO (Session, String) -> [TestTree]
 building io =
-  [ -- **With no splices the term is known when the file loads**, so the
+  [ -- **With no splices the node is known when the file loads**, so the
     -- operand is a value and not an expression.
     testCase "a region with no splices is a value" $ do
       o <- operandOfRule "rule lit x :- do t = LC`( f g )` ; say \"x\""
       case o of
-        Lit (VTerm t) ->
-          t @?= con "LC.app" [con "LC.var" [Primitive (LString "f")], con "LC.var" [Primitive (LString "g")]]
+        Lit (VSurface z) ->
+          focus z @?= SurfaceObject "LC" Nothing [ObjectText "( f g )"]
         other -> assertFailure (show other)
 
-  , testCase "and one with splices is assembled when it is read" $ do
+    -- **A splice takes a surface term at whichever slot it stands at**, a token
+    -- class included, because that is what a splice is in surface text —
+    -- 'Thena.Language.Build.buildSurface' puts the supplied term in and the
+    -- slot's own kind is elaboration's business, not the region's.
+  , testCase "and one with splices takes a surface term at each of them" $ do
       o <- operandOfRule "rule lit x :- do t = LC[var]`${x}` ; say \"x\""
-      operandIn [("x", VText "zzz")] o
-        @?= Right (VTerm (con "LC.var" [Primitive (LString "zzz")]))
+      operandIn [("x", VSurface (rootedAt (SurfaceLiteral (LString "zzz"))))] o
+        @?= Right (VSurface (rootedAt (SurfaceObject "LC" (Just "var")
+              [ObjectSplice (SurfaceLiteral (LString "zzz"))])))
 
-    -- **What keeps a hole honest is the check at load, not the assembly.** The
-    -- fold writes whichever literal the value is, and a body that puts the
-    -- wrong kind there never gets that far.
+    -- **The load-time check survives the tree being thrown away**, which is the
+    -- one thing the rebuilt operand had to keep: the region is still parsed when
+    -- the base is read, and a splice's type is still read off the region, so a
+    -- body that uses the same name as a @Core@ is refused there and not when a
+    -- rule happens to run.
   , testCase "the wrong kind at a token class is refused when the base loads" $ do
       r <- refused io (base "rule lit x :- do t = LC[var]`${x}` ; fill x")
       case r of

@@ -20,7 +20,7 @@ module Thena.View.Instral
   , StatementDetail (..)
   , OperandView (..)
   , ValueView (..)
-  , SkeletonView (..)
+  , ObjectPieceView (..)
   , displayBlock
   , displayValue
   , displayOperand
@@ -37,6 +37,7 @@ import Thena.Instral.Ops
   , Instr (..)
   , Op (..)
   , Operand (..)
+  , RegionBit (..)
   , Skeleton (..)
   , Value (..)
   , opKeyword
@@ -110,22 +111,27 @@ data OperandView
   | OpndLiteral ValueView
   | OpndList [OperandView]
   | OpndPair OperandView OperandView
-  | OpndObject (SkeletonView OperandView)
+  | OpndObject String (Maybe String) [ObjectPieceView]
+    -- ^ a region of a declared object language, written in a body: the
+    -- language, the production to start at if one was written, and the region's
+    -- text split at its splices.
+    --
+    -- **IT WAS A SKELETON UNTIL MS13 PHASE 364**, because the operand had
+    -- thrown the region away and kept the constructor application it denoted. It
+    -- denotes a surface term now — his ruling of 2026-12-01 — and the region is
+    -- what one carries, so this is the shape
+    -- 'Thena.View.Surface.ASurfaceObjectTerm' already had for the same node in a
+    -- surface term.
   deriving (Eq, Show)
 
--- | An object term built inside a body (MS6 phase 104c) — a production and
--- its slots, or a literal, or a hole still to be filled.
+-- | One piece of an object region: literal text, or a splice.
 --
--- **Not 'Thena.View.Core.AnObjectTerm'.** That shape is a *term*,
--- addressed and read against a grammar; this is the *skeleton* a rule body
--- builds one from, with no grammar and no address — 'Thena.Render.renderSkeleton'
--- draws the same distinction in text, writing @app(var("f"), x)@ rather than
--- notation because "the region's own notation needs the grammar and this
--- printer has none".
-data SkeletonView a
-  = SkelNode String [SkeletonView a]
-  | SkelLiteral String
-  | SkelHole a
+-- **The operand at a splice, where the surface's own
+-- 'Thena.View.Surface.ASurfacePieceSplice' carries a written term** — that is
+-- the one difference between a region in a body and a region in a module.
+data ObjectPieceView
+  = AnObjectPieceText String
+  | AnObjectPieceSplice OperandView
   deriving (Eq, Show)
 
 -- | A runtime value, generically — 'Thena.Instral.Ops.Value's own shapes.
@@ -231,13 +237,12 @@ displayOperand sp gs budget env bs n at o = case o of
   Lit v -> OpndLiteral (displayValue sp gs budget env bs n at v)
   ListOf os -> OpndList (map go os)
   PairOf a b -> OpndPair (go a) (go b)
-  ObjectOf sk -> OpndObject (skeleton sk)
+  ObjectRegion lang prod bits -> OpndObject lang prod (map bit bits)
   where
     go = displayOperand sp gs budget env bs n at
-    skeleton sk = case sk of
-      SNode sn kids -> SkelNode (nameDotted sn) (map skeleton kids)
-      SLit l -> SkelLiteral (literalText l)
-      SHole _ o' -> SkelHole (go o')
+    bit b = case b of
+      RegionText t    -> AnObjectPieceText t
+      RegionSplice o' -> AnObjectPieceSplice (go o')
 
 -- | A runtime value, generically — shared with 'Thena.View.Machine',
 -- whose @env@ pane is values with no operand around them at all.
@@ -282,13 +287,6 @@ displayValue sp gs budget env bs n at v = case v of
   VSurface z -> ValSurface (displaySurface sp (focus z))
   where
     go = displayValue sp gs budget env bs n at
-
-literalText :: Literal -> String
-literalText l = case l of
-  LString s -> escapeString s
-  LChar c   -> escapeChar c
-  LInt k    -> show k
-  LRegex r  -> "/" ++ r ++ "/"
 
 answerKindText :: AnswerKind -> String
 answerKindText k = case k of

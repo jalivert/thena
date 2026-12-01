@@ -183,13 +183,17 @@ insideSurface = do
   [ l | l <- [ "elaborate surface`", "elaborate surface`\\ x ", "elaborate surface`(f a) " ]
       , Just _ <- [offeredStuck (offerIn s l)] ] @?= []
 
--- | A @Core@ slot gains @core\`@ and keeps every object tag it had.
+-- | A @Core@ slot gains @core\`@ and **no object language's tag** — MS13 phase
+-- 364, his ruling of 2026-12-01. A declared language's notation denotes a
+-- surface term, so its tag stands where @surface\`@ stands and nowhere else;
+-- it was offered here until that phase, which offered it at @fill@ and not at
+-- @elaborate@ — the wrong way round.
 coreTagOffered :: IO ()
 coreTagOffered = do
   s <- withLC
   let o = offeredOptions (offerIn s "fill ")
-  [ x | x <- [ALiteralSymbol "core`", ALiteralSymbol "LC`"], x `notElem` o ] @?= []
-  ALiteralSymbol "surface`" `elem` o @?= False
+  ALiteralSymbol "core`" `elem` o @?= True
+  [ x | x <- [ALiteralSymbol "surface`", ALiteralSymbol "LC`"], x `elem` o ] @?= []
   -- And the development calculus answers inside it, including the forms only it
   -- has: a claim's @?@, and a binder that must carry its type.
   let o' = offeredOptions (offerIn s "fill core`let ")
@@ -623,14 +627,18 @@ shiftedColumn = do
     Just r  -> recoveredColumn r @?= 17
     Nothing -> assertFailure "expected recovery inside the literal"
 
--- | **The phase.** A @Core@ slot may be written as a tagged term literal, so the
--- tag is offered where the slot is.
+-- | **The phase.** A slot may be written as a tagged term literal, so the tag is
+-- offered where the slot is.
+--
+-- **The slot is a @Surface@ one since MS13 phase 364** — his ruling of
+-- 2026-12-01: an object region denotes a surface term, so @elaborate@ is where
+-- the tag belongs and @fill@, which wants a @Core@, is where it does not.
 tagOffered :: IO ()
 tagOffered = do
   s <- withLC
-  let opts = offeredOptions (offerIn s "fill ")
+  let opts = offeredOptions (offerIn s "elaborate ")
   if ALiteralSymbol "LC`" `elem` opts then pure ()
-    else assertFailure ("expected LC` at a Core slot: " <> show opts)
+    else assertFailure ("expected LC` at a Surface slot: " <> show opts)
 
 -- | **And this is what makes it worth doing**: one chart reads the whole line, so
 -- the offer inside the literal is an ordinary answer and not a recovered one.
@@ -639,7 +647,7 @@ tagOffered = do
 insideIsDirect :: IO ()
 insideIsDirect = do
   s <- withLC
-  let o = offerIn s "fill LC`( \955 x : "
+  let o = offerIn s "elaborate LC`( \955 x : "
   offeredRecovered o @?= Nothing
   offeredStuck o @?= Nothing
   if ALiteralSymbol "\953" `elem` offeredOptions o then pure ()
@@ -653,7 +661,7 @@ insideIsDirect = do
 fenceOffered :: IO ()
 fenceOffered = do
   s <- withLC
-  [ w | ALiteralSymbol w <- offeredOptions (offerIn s "fill LC`( \955 x : \953 . x ) ") ]
+  [ w | ALiteralSymbol w <- offeredOptions (offerIn s "elaborate LC`( \955 x : \953 . x ) ") ]
     @?= ["[", "`"]
 
 -- | @LC[abs]\`@ says which production the literal is, so only that production's
@@ -661,7 +669,7 @@ fenceOffered = do
 namedProduction :: IO ()
 namedProduction = do
   s <- withLC
-  [ w | ALiteralSymbol w <- offeredOptions (offerIn s "fill LC[abs]`( ") ] @?= ["\955"]
+  [ w | ALiteralSymbol w <- offeredOptions (offerIn s "elaborate LC[abs]`( ") ] @?= ["\955"]
 
 -- | **The bug this phase made and caught.** Reaching a named production through a
 -- nonterminal of its own was the first shape, and the chart names whatever
@@ -677,7 +685,7 @@ noSynthetic = do
       -- punctuation in it, so there is nothing for the view to map.
       ours n = "At:" `isPrefixOf` n || "Elements:" `isPrefixOf` n || '/' `elem` n
   [ n
-    | l <- [ "fill ", "fill LC`", "fill LC[var]`", "fill LC[abs]`( "
+    | l <- [ "fill ", "elaborate LC`", "elaborate LC[var]`", "elaborate LC[abs]`( "
            , "elaborate ", "elaborate surface`", "elaborate surface`\\ x "
            , "fill core`", "fill core`let ? x : ", ":infer ", ":core ", ":parse LC "
            ]
@@ -699,9 +707,9 @@ noSynthetic = do
 labelIsTheTag :: IO ()
 labelIsTheTag = do
   s <- withLC
-  let labels = map productionName (offeredProductions (offerIn s "fill "))
+  let labels = map productionName (offeredProductions (offerIn s "elaborate "))
   [ l | l <- labels, "examples." `isInfixOf` l ] @?= []
-  if "Core/`LC" `elem` labels && "Core/`LC[app]" `elem` labels then pure ()
+  if "Surface/`LC" `elem` labels && "Surface/`LC[app]" `elem` labels then pure ()
     else assertFailure ("expected LC's two operand labels: " <> show labels)
 
 -- | The object grammars are concatenated into one rule set with @instral@'s own
@@ -748,7 +756,7 @@ productionsMayShareAWord = do
   s <- case following Strict s1 r of
     Just io -> do (s2, _, _) <- io; pure s2
     Nothing -> pure s1
-  let opened l = [ w | ALiteralSymbol w <- offeredOptions (offerIn s ("fill " <> l)) ]
+  let opened l = [ w | ALiteralSymbol w <- offeredOptions (offerIn s ("elaborate " <> l)) ]
   opened "A[same]`" @?= ["("]
   opened "A[same]`( " @?= ["a"]
   opened "B[same]`( " @?= ["b"]
@@ -865,7 +873,7 @@ tableMatchesHelp =
 statementUntouched :: IO ()
 statementUntouched = do
   s <- withLC
-  let o = offerIn s "fill "
+  let o = offerIn s "elaborate "
   offeredStuck o @?= Nothing
   if ALiteralSymbol "LC`" `elem` offeredOptions o then pure ()
     else assertFailure "a statement line must be unaffected by the command grammar"

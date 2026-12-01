@@ -196,6 +196,7 @@ import Thena.Instral.Ops
   , Instr (..)
   , Op
   , Operand (..)
+  , RegionBit (..)
   , Rule (..)
   , Pattern (..)
   , Value (..)
@@ -1450,10 +1451,18 @@ renderOperand ren ctx o = case o of
   ListOf os  -> "[" ++ intercalate ", " (map (renderOperand ren ctx) os) ++ "]"
   PairOf a b ->
     "(" ++ renderOperand ren ctx a ++ ", " ++ renderOperand ren ctx b ++ ")"
-  -- **An object term prints as the shape it is**, not as the region it was
-  -- written as (MS6 phase 104c): the text is gone by the time a rule is
-  -- listed, and printing it back would need the grammar here.
-  ObjectOf sk -> renderSkeleton (renderOperand ren ctx) sk
+  -- **An object region prints as it was written** (MS13 phase 364), which it
+  -- could not until the operand kept its text: it printed as the constructor
+  -- application the region denoted, because resolution had thrown the region
+  -- away. 'Thena.Syntax.Print.surf' writes the same form for the same node in a
+  -- surface term, and 'coreRegion' below writes it for a @core@ one.
+  ObjectRegion lang prod bits ->
+    lang ++ maybe "" (\p -> "[" ++ p ++ "]") prod
+      ++ [tick] ++ concatMap bit bits ++ [tick]
+    where
+      bit b = case b of
+        RegionText t    -> concatMap escapeRaw t
+        RegionSplice o' -> "$" ++ ['{'] ++ renderOperand ren ctx o' ++ ['}']
 
 -- | An object term's shape, with whatever stands at its holes (MS6 phase
 -- 104c). Written as the constructor application it is — @app(var("f"), x)@ —

@@ -24,13 +24,12 @@ import Thena.View.Address (Address (..))
 import Thena.View.Core (Budget (..))
 import Thena.View.Instral
   ( OperandView (..)
-  , SkeletonView (..)
   , StatementDetail (..)
   , StatementView (..)
   , ValueView (..)
   , displayBlock
   )
-import Thena.View.Redraw (redraw, redrawSurface)
+import Thena.View.Redraw (redraw, redrawObjectRegion, redrawSurface)
 import Thena.Files (startingSession)
 import Thena.Render
   ( rendering
@@ -104,14 +103,7 @@ redrawOperand o = case o of
   OpndLiteral v -> redrawValue v
   OpndList os -> "[" <> intercalate ", " (map redrawOperand os) <> "]"
   OpndPair a b -> "(" <> redrawOperand a <> ", " <> redrawOperand b <> ")"
-  OpndObject sk -> redrawSkeleton redrawOperand sk
-
-redrawSkeleton :: (a -> String) -> SkeletonView a -> String
-redrawSkeleton at sk = case sk of
-  SkelNode nm [] -> nm
-  SkelNode nm kids -> nm <> "(" <> intercalate ", " (map (redrawSkeleton at) kids) <> ")"
-  SkelLiteral t -> t
-  SkelHole a -> "$" <> "{" <> at a <> "}"
+  OpndObject lang prod ps -> redrawObjectRegion redrawOperand lang prod ps
 
 redrawValue :: ValueView -> String
 redrawValue v = case v of

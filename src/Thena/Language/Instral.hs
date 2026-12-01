@@ -348,10 +348,12 @@ operandProductions fs types = concatMap forType types
 -- itself, which is what makes @fill LC\`( \955 x : @ offer @\953@ — @abs@'s type slot,
 -- read out of the grammar the user wrote.
 --
--- **It stands where a @Core@ stands**, because that is what one resolves to:
--- @Thena.Rules@ turns a region of a declared object language into a @VTerm@ or an
--- @ObjectOf@, never a @Surface@. It is offered at a variable-typed slot too, since
--- an undeclared rule's slot takes anything.
+-- **IT STANDS WHERE A @Surface@ STANDS — MS13 PHASE 364**, because that is what
+-- one resolves to: @Thena.Rules@ turns a region of a declared object language
+-- into the unparsed surface region a module's text turns into, by his ruling of
+-- 2026-12-01. It stood where a @Core@ stood until then, which offered the tag at
+-- @fill@ and not at @elaborate@ — the wrong way round. It is offered at a
+-- variable-typed slot too, since an undeclared rule's slot takes anything.
 --
 -- **@surface\`…\`@ and @core\`…\`@ are not here**, and that is deliberate — see the
 -- module header of "Thena.View.Statement" for what still answers for them.
@@ -365,9 +367,9 @@ operandProductions fs types = concatMap forType types
 -- dotted** and 'productionNames' is asked by it.
 literalProductions :: [Grammar] -> InScope -> [Ty] -> [E.Rule]
 literalProductions gs sc types =
-  [ rule t l (written l) | t <- coreish, l <- languageNames gs ]
+  [ rule t l (written l) | t <- surfaceish, l <- languageNames gs ]
     ++ [ atRule t l (written l) p
-       | t <- coreish, l <- languageNames gs, p <- productionNames gs l ]
+       | t <- surfaceish, l <- languageNames gs, p <- productionNames gs l ]
     ++ builtIn
   where
     -- **The TAG shortens and the KEY does not.** A tag is a spelling and the
@@ -376,6 +378,9 @@ literalProductions gs sc types =
     -- points into stays dotted.
     written l = tagText gs sc (nameFromText l)
     coreish = [ t | t <- types, t == TCore || isVariable t ]
+    -- **Where a declared language's tag stands, since MS13 phase 364** — the
+    -- same predicate @surface\`…\`@ uses below, and for the same reason.
+    surfaceish = [ t | t <- types, t == TSurface || isVariable t ]
 
     isVariable t = case t of { TVar _ -> True; _ -> False }
 

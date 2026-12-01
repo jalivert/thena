@@ -13,9 +13,17 @@ rule base inspecting where
 -- and the module stays in the session afterwards because these rules run there
 -- later.
 --
--- In a rule an object term is a Core value, like any other term. Written in a
--- pattern it MATCHES, and ${…} binds what stands in that slot; written in an
--- operand it BUILDS, and ${…} supplies it.
+-- An object term written in a rule reads two ways, and the two are not the
+-- same kind of thing.
+--
+-- Written in a PATTERN it matches a term the session already holds, and ${…}
+-- binds what stands in that slot. A term is a term, so what it matches is a
+-- Core — the same value the kernel checks.
+--
+-- Written in an OPERAND it is a surface term, exactly as it is in a module's
+-- text, and ${…} supplies a surface term for the slot. So it is built by
+-- elaborating it, which is what `elaborate` does for anything a user writes;
+-- a rule that wants to put an object term into the proof writes that.
 
 import examples.Stlc01Syntax
 
@@ -23,12 +31,16 @@ import examples.Stlc01Syntax
 -- rule is searched, so the clause whose pattern matches is the one that runs.
 -- At a token-class slot ${…} binds the String itself, not a term.
 --
---   thena spine> describe LC`( λ x : ι . x )`
+-- It takes a Core, so what it is called with is a term the session holds —
+-- here the two λ-terms 01 defines, resolved by name:
+--
+--   thena spine> do t = resolve-name "identity" ; describe t
 --   a function binding x
---   thena spine> describe LC`y`
---   a variable called y
---   thena spine> describe LC`( f y )`
+--   thena spine> do t = resolve-name "selfApplied" ; describe t
 --   an application
+--
+-- The var clause is the one a written occurrence reaches: `LC[var]`${s}`` binds
+-- the word itself, so a term that is one variable answers with its name.
 describe : Core -> ()
 rule describe LC[var]`${s}` :- do
   say (concat "a variable called " s)
@@ -37,14 +49,19 @@ rule describe LC[abs]`( λ ${x} : ${T} . ${E} )` :- do
 rule describe LC[app]`( ${f} ${a} )` :- do
   say "an application"
 
--- At a hole of type LC, `self-apply t` fills it with ( t t ):
+-- At a hole of type LC, `self-apply t` builds ( t t ) there. Its argument is a
+-- surface term, and so is the region it writes: the two ${t}s put the same
+-- written term in twice and `elaborate` turns the whole of it into the proof.
 --
 --   thena spine> :theorem w : LC
 --   thena spine> self-apply LC`( λ x : ι . x )`
 --   thena spine> qed
 --   thena spine> :show w
---   w = … app (abs "x" base (var "x")) (abs "x" base (var "x")) …
-self-apply : Core -> ()
+--   w = … LC`( ${M} ${N} )` … with M and N the two copies of the λ-term
+--
+-- Elaboration parks each piece it reads in a binding of its own, so the proof
+-- term is a chain of lets rather than one line. That is what elaborating any
+-- written term leaves behind and it is δ-equal to the term itself.
+self-apply : Surface -> ()
 rule self-apply t :- do
-  fill LC`( ${t} ${t} )`
-  ; solve
+  elaborate LC`( ${t} ${t} )`

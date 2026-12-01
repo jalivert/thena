@@ -23,6 +23,7 @@ module Thena.View.Redraw
   ( redraw
   , occurs
   , redrawSurface
+  , redrawObjectRegion
   , redrawChain
   , chainText
   , markedChainText
@@ -45,6 +46,7 @@ import Thena.View.Core
   , Reachable (..)
   , Shape (..)
   )
+import Thena.View.Instral (ObjectPieceView (..), OperandView)
 import Thena.View.Surface
   ( SurfaceArgView (..)
   , SurfaceArmView (..)
@@ -55,6 +57,24 @@ import Thena.View.Surface
   )
 import Thena.Surface.Concrete (Analysis (..), Plicity (..))
 import Thena.Syntax.Print (tick)
+
+-- | An object region written in a rule body, drawn back as it was written
+-- (MS13 phase 364) — the language, the production if one was written, and the
+-- text with an operand at each splice.
+--
+-- **One copy, for this module's own reason.** Three suites draw an
+-- 'Thena.View.Instral.OperandView' and each held its own twelve lines for the
+-- old skeleton shape; the fence and the escaping are 'Thena.Render''s and a
+-- second list of them is what this module exists to stop.
+redrawObjectRegion
+  :: (OperandView -> String) -> String -> Maybe String -> [ObjectPieceView] -> String
+redrawObjectRegion at lang prod ps =
+  lang ++ maybe "" (\p -> "[" ++ p ++ "]") prod
+    ++ [tick] ++ concatMap piece ps ++ [tick]
+  where
+    piece pc = case pc of
+      AnObjectPieceText txt   -> concatMap escapeRaw txt
+      AnObjectPieceSplice a   -> "$" ++ "{" ++ at a ++ "}"
 
 -- | What an editor is: a function from a 'Display' to text, and nothing else.
 redraw :: Display -> String

@@ -58,7 +58,7 @@ import Thena.View.Development (ConstraintView (..), LinkShape (..), LinkView (..
 import Thena.View.Goals (GoalKind (..), GoalView (..))
 import Thena.View.Instral
   ( OperandView (..)
-  , SkeletonView (..)
+  , ObjectPieceView (..)
   , StatementDetail (..)
   , StatementView (..)
   , ValueView (..)
@@ -680,13 +680,20 @@ renderOperand op = case op of
   OpndLiteral v -> renderValue v
   OpndList xs -> "[" <> intercalate ", " (map renderOperand xs) <> "]"
   OpndPair a b -> "(" <> renderOperand a <> ", " <> renderOperand b <> ")"
-  OpndObject skel -> renderSkeleton skel
+  OpndObject lang prod ps -> renderObjectRegion lang prod ps
 
-renderSkeleton :: SkeletonView OperandView -> String
-renderSkeleton skel = case skel of
-  SkelNode name args -> name <> "(" <> intercalate ", " (map renderSkeleton args) <> ")"
-  SkelLiteral t -> t
-  SkelHole op -> renderOperand op
+-- | An object region in a rule body, drawn as it was written (MS13 phase 364).
+--
+-- **The text is drawn as the author typed it, escapes undone**, which is what a
+-- pane wants: this is a display and not a form anything re-reads.
+renderObjectRegion :: String -> Maybe String -> [ObjectPieceView] -> String
+renderObjectRegion lang prod ps =
+  lang <> maybe "" (\p -> "[" <> p <> "]") prod
+    <> "`" <> concatMap piece ps <> "`"
+  where
+    piece pc = case pc of
+      AnObjectPieceText t -> t
+      AnObjectPieceSplice op -> "$" <> "{" <> renderOperand op <> "}"
 
 -- | 'ValSurface' is rendered as a placeholder for now — a real surface
 -- printer ('Thena.View.Surface' has the structure) is its own piece of

@@ -475,8 +475,12 @@ language LC, M, N, E where
 - **`` LC`…` `` is a term of it**, in a surface term and in `instral` alike, and
   it is the constructor application the text denotes:
   `` LC`( λ x : ι . x )` `` is `abs "x" base (var "x")`.
-- **In a rule it is a `Core` value**, at the type `Core`. There is no type per
-  language and nothing to coerce: an object term is a term.
+- **In a rule it reads two ways, and they are not the same kind of thing.**
+  Written in an operand it is a *surface* term, exactly as it is in a module's
+  text, so a rule puts one into the proof by elaborating it:
+  `` elaborate LC`( ${t} ${t} )` ``. Written in a pattern it matches a `Core`,
+  because a term of `LC` *is* a `Core` — there is no type per language and
+  nothing to coerce.
 - **In a pattern it matches**, and `${…}` binds what stands in its slot:
 
   ```

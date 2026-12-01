@@ -8559,6 +8559,44 @@ a term as object text or in Core notation, and it does not remember your spacing
 it buys is that the two spellings are one term everywhere, with no rule about when
 they are interchangeable, because there is nothing to interchange.
 
+### A tagged literal in a term position is a surface term, so building one goes through elaboration
+
+*Decided 2026-12-01.*
+
+`` LC`( λ x : ι . x )` `` is a surface term — a region of text and the name of the
+grammar to read it with — and that is what it is **everywhere**: in a module's text, in
+a rule's body, and on a line you type. So a rule puts one into a proof the way it puts
+any written term into a proof, by elaborating it:
+
+```
+self-apply : Surface -> ()
+rule self-apply t :- do
+  elaborate LC`( ${t} ${t} )`
+```
+
+**It used to be read twice over, and the canonical line was the one that failed.** In a
+module the region survived unparsed and was elaborated; in a rule body and at the prompt
+it was parsed when the file was read and became a `Core` outright. So
+`` elaborate LC`identity` `` was refused — *wanted Surface, got Core* — and
+`` fill LC`identity` ``, which skips elaboration, was the line that worked.
+
+**Matching and printing do not move, and the reason is what a notation is.** A notation
+is a spelling for a declared datatype, not a feature of the surface language, and where a
+reading may stand is decided by its type. A term of `LC`, once it exists, is a `Core` —
+which is why `:show` has always written one back in `LC`'s own notation. So a pattern
+over an object term still matches the `Core` a goal or a hypothesis is, and a tactic can
+still be directed by the mathematics it is about.
+
+**What it costs is one direction.** A `Core` a rule is holding cannot be wrapped in an
+object term any more: a splice in a region is a surface term, and no surface node holds a
+`Core`. A term that must be written down and then taken apart is defined under a name and
+mentioned by it.
+
+**The alternative was to make a naked tagged literal illegal outside a module's text.** It
+would force `` surface`LC`…`` ``, which does not lex — the backtick is the fence — and it
+would make one notation legal in one language and illegal in another, which is the
+special-casing the whole design is against.
+
 ### Completion is derived from the op table, so it can never disagree with dispatch
 
 Typing at the prompt offers you the statements that exist *now*: every op, and every
@@ -8610,9 +8648,10 @@ point in a line and you get the words, the token classes and the productions tha
 stand there, narrowed to the type the position wants.
 
 ```
-fill                 -- a Core goes here: a name, a call, or a tagged literal
+fill                 -- a Core goes here: a name, or a call
 fill ( typeof        -- inside a call: its own argument, which is a Core
-fill LC`( λ x :      -- inside a literal: ι, from the grammar YOU declared
+elaborate            -- a Surface goes here, so a tagged literal may be written
+elaborate LC`( λ x : -- inside a literal: ι, from the grammar YOU declared
 h = here             -- a binding
 goto                 -- ...and h is offered here, with its type
 :inf                 -- completes to :infer

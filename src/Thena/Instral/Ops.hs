@@ -14,6 +14,7 @@ module Thena.Instral.Ops
   , Identifier (..)
   , Value (..)
   , Operand (..)
+  , RegionBit (..)
   , operandIn
   , Instr (..)
   , Op (..)
@@ -60,7 +61,7 @@ import Data.Maybe (isJust)
 
 import Thena.Core.Level (Level, levelOfNat)
 import Thena.Core.Term
-  (Core (App, Global, Primitive, Trusted, Universe),
+  (Core (App, Primitive, Trusted, Universe),
    GlobalName (..), Ident (..), Literal (..), Opened, Var,
    nameDotted)
 -- | Qualified for one constructor: the kernel's 'Thena.Core.Term.Eliminate' and
@@ -69,19 +70,21 @@ import qualified Thena.Core.Term as Term
 import Thena.Instral.Pattern
   ( Pattern (..), Skeleton (..), Slot (..), CoreP (..), CoreSlot (..), LevelP (..)
   , ComponentP (..), componentPSlots, componentPBinds
-  , skeletonHoles, corePSlots, patternBinds, patternIrrefutable )
+  , corePSlots, patternBinds, patternIrrefutable )
 import Thena.Instral.Type (Signature (..), Ty (..))
 import Thena.Development.Cursor (Part (..), Cursor, Focus (..), focus)
 import qualified Thena.Development.Component as Component
 import Thena.Core.Reduce (whnf)
 import Thena.Global.Env (ArgRole, GlobalEnv, InductiveDefinition)
 import Thena.Language.Reader (Block)
-import Thena.Surface.Concrete (Plicity, SurfacePattern)
+import Thena.Surface.Concrete
+  (Plicity, SurfacePattern, ObjectPiece (..), Surface (SurfaceObject))
 import Thena.Tactics.Eliminate (MethodShape, spineOf)
 import Thena.Tactics.Specialise (Binder)
 import Thena.Syntax.Concrete (Raw, splicesIn)
 import Thena.Syntax.Lexer (Pos)
 import Thena.Surface.Zipper (SurfaceZipper)
+import qualified Thena.Surface.Zipper as Zipper
 
 -- | A name in a rule body's environment. Not a 'Thena.Core.Term.Var' and not an
 -- 'Thena.Core.Term.Ident': those name things in the development, this names an
@@ -302,15 +305,35 @@ data Operand
     -- statement of its own.
   | PairOf Operand Operand
     -- ^ @(a, b)@ (MS5 phase 65), and the same two remarks apply.
-  | ObjectOf (Skeleton Operand)
-    -- ^ @LC\`( ${f} ${a} )\`@ — **a term of an object language with splices to
-    -- fill** (MS6 phase 104c): the reading, and one operand per splice in the
-    -- order the reading numbered them.
+  | ObjectRegion String (Maybe String) [RegionBit]
+    -- ^ @LC\`( ${f} ${a} )\`@ — **a region of a declared object language with
+    -- splices to fill** (MS6 phase 104c, rebuilt at MS13 phase 364): the
+    -- language, the production to start at if one was written, and the region's
+    -- text split at its splices.
     --
-    -- **Not a 'Lit', for 'ListOf'\'s reason**: what the term /is/ depends on
-    -- the environment, so it is only known when the operand is read. A region
-    -- with no splices does not reach here — it is built at resolution and
-    -- becomes a 'Lit'.
+    -- **IT BUILDS A SURFACE TERM AND NOT A 'Thena.Core.Term.Core' — HIS RULING
+    -- OF 2026-12-01.** A tagged term literal is a surface feature, so what it
+    -- denotes in a term position is the same unparsed
+    -- 'Thena.Surface.Concrete.SurfaceObject' that surface text denotes, and
+    -- building one goes through elaboration like any other surface term. The
+    -- region is parsed when the base is read, but only as a check: the reading
+    -- that counts is made at elaboration, with the session's grammars.
+    --
+    -- **Not a 'Lit', for 'ListOf'\'s reason**: what stands at a splice depends
+    -- on the environment, so it is only known when the operand is read. A region
+    -- with no splices does not reach here — it is a 'Lit' from resolution on.
+  deriving (Eq, Show)
+
+-- | One piece of an object region written in an operand position: literal text,
+-- or a splice to read (MS13 phase 364).
+--
+-- **It is 'Thena.Surface.Concrete.ObjectPiece' one level down**, and the
+-- difference is the whole of what a rule body adds: a splice there is a written
+-- term, and here it is an operand this module reads to a
+-- 'Thena.Surface.Concrete.Surface'.
+data RegionBit
+  = RegionText String
+  | RegionSplice Operand
   deriving (Eq, Show)
 
 -- | What an operand denotes, or the name that had nothing bound to it.
@@ -335,27 +358,24 @@ operandIn e o = case o of
   -- a body must be bound/ still true of an element.
   ListOf os -> VList <$> traverse (operandIn e) os
   PairOf a b -> VPair <$> operandIn e a <*> operandIn e b
-  -- **Assembled here, and it needs no grammar** (MS6 phase 104c): resolution
-  -- did everything the grammar was for and left a shape with holes, so this
-  -- is a fold that reads an operand at each one.
+  -- **Put together here, and it needs no grammar** (MS6 phase 104c, rebuilt at
+  -- MS13 phase 364): the pieces are text and operands, and what comes out is the
+  -- unparsed region that surface text produces. The grammar is asked for at
+  -- elaboration, which is where the same node written in a module asks for it.
   --
-  -- **A hole at a token class takes the value, not a term**: @LC[var]\`${s}\`@
-  -- with @s : String@ writes the @String@ in where the constructor wants one.
-  -- A value of the wrong kind there is a run-time failure like any other
-  -- operand of the wrong type.
-  ObjectOf sk -> VTerm <$> assemble sk
+  -- **EVERY SPLICE IS A SURFACE TERM, at a token class as much as at a term
+  -- slot**, because that is what a splice is in surface text —
+  -- 'Thena.Language.Build.buildSurface' takes the supplied term at whichever
+  -- slot it stands. A value of another kind there is a run-time failure like any
+  -- other operand of the wrong type.
+  ObjectRegion lang prod bits ->
+    VSurface . Zipper.rootedAt . SurfaceObject lang prod <$> traverse bit bits
   where
-    assemble sk' = case sk' of
-      SNode nm kids -> foldl App (Global nm []) <$> traverse assemble kids
-      SLit l        -> Right (Primitive l)
-      SHole AtTerm o' -> operandIn e o' >>= \v -> case v of
-        VTerm t -> Right t
-        _       -> Left (spliceName o')
-      SHole (AtPrimitive _) o' -> operandIn e o' >>= \v -> case v of
-        VText x -> Right (Primitive (LString x))
-        VChar c -> Right (Primitive (LChar c))
-        VInt k  -> Right (Primitive (LInt (fromIntegral k)))
-        _       -> Left (spliceName o')
+    bit b = case b of
+      RegionText t    -> Right (ObjectText t)
+      RegionSplice o' -> operandIn e o' >>= \v -> case v of
+        VSurface z -> Right (ObjectSplice (Zipper.focus z))
+        _          -> Left (spliceName o')
     spliceName o' = case o' of
       Ref n -> n
       _     -> "a splice"
@@ -2112,8 +2132,8 @@ refsIn o = case o of
   Lit _      -> []
   ListOf os  -> concatMap refsIn os
   PairOf a b -> refsIn a ++ refsIn b
-  -- An object term's splices are names it reads, for the reason above.
-  ObjectOf sk -> concatMap refsIn (skeletonHoles sk)
+  -- An object region's splices are names it reads, for the reason above.
+  ObjectRegion _ _ bits -> concatMap refsIn [ o' | RegionSplice o' <- bits ]
 
 -- | Every operand an op reads, in the order it is written, **each with the type
 -- the op wants there** (MS5 phase 66b).
